@@ -2,6 +2,8 @@ name: Diagnose TubeSync Docker build exit waits
 
 on:
   workflow_dispatch:
+  push:
+    branches: 'test-diagnose-python-exit-wait.yml'
 
 permissions:
   contents: read
