@@ -1,0 +1,124 @@
+name: Diagnose TubeSync Docker build exit waits
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        stats_db: [shared, isolated]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Get Docker build version inputs
+        id: ffmpeg
+        uses: ./.github/actions/FFmpeg
+
+      - name: Get yt-dlp release
+        id: ytdlp
+        uses: ./.github/actions/yt-dlp
+
+      - name: Get yt-dlp EJS release
+        id: ejs
+        uses: ./.github/actions/yt-dlp
+        with:
+          repository_name: ejs
+
+      - name: Create and instrument a separate build context
+        env:
+          STATS_DB_MODE: ${{ matrix.stats_db }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="${RUNNER_TEMP}/tubesync-${STATS_DB_MODE}"
+          mkdir -p "$context"
+          cp -a "${GITHUB_WORKSPACE}/." "$context/"
+
+          # Add recurring all-thread stack dumps. This lets the build log show
+          # where Python is blocked if the command has printed success but its
+          # process has not exited.
+          cat > "$context/tubesync/diag_manage.py" <<'PY'
+          import faulthandler
+          import runpy
+          import sys
+
+          script = sys.argv[1]
+          sys.argv = [script, *sys.argv[2:]]
+          faulthandler.dump_traceback_later(10, repeat=True)
+          runpy.run_path(script, run_name="__main__")
+          PY
+
+          # Run the two build-time Django commands through the diagnostic wrapper.
+          python3 - "$context/Dockerfile" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          replacements = {
+              "/usr/bin/python3 -B /app/manage.py compilescss":
+              "/usr/bin/python3 -B /app/diag_manage.py /app/manage.py compilescss",
+              "/usr/bin/python3 -B /app/manage.py collectstatic --no-input --link":
+              "/usr/bin/python3 -B /app/diag_manage.py /app/manage.py collectstatic --no-input --link",
+          }
+          for old, new in replacements.items():
+              if text.count(old) != 1:
+                  raise SystemExit(f"Expected exactly one occurrence of: {old}")
+              text = text.replace(old, new)
+          path.write_text(text)
+          PY
+
+          # In the isolated variant, keep Huey stats enabled but point its
+          # SQLite file away from the Huey queue database.
+          if [ "$STATS_DB_MODE" = isolated ]; then
+            python3 - "$context/tubesync/tubesync/settings.py" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          old = "'filename': HUEY['connection']['filename'],"
+          new = "'filename': '/tmp/tubesync-huey-stats-isolated.sqlite3',"
+          if text.count(old) != 1:
+              raise SystemExit(f"Expected exactly one occurrence of: {old}")
+          path.write_text(text.replace(old, new))
+          PY
+          fi
+
+          echo "Build context: $context"
+          echo "Stats database mode: $STATS_DB_MODE"
+
+      - name: Build diagnostic image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/tubesync-${{ matrix.stats_db }}
+          file: ${{ runner.temp }}/tubesync-${{ matrix.stats_db }}/Dockerfile
+          platforms: linux/amd64
+          target: tubesync
+          push: false
+          load: true
+          tags: tubesync-exit-probe:${{ matrix.stats_db }}
+          progress: plain
+          cache-from: type=gha,scope=buildkit-linux-amd64
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
+          build-args: |
+            IMAGE_NAME=tubesync
+            BASE_DEBIAN_SNAPSHOT_URI=
+            BASE_DEBIAN_UNHOLD_PKGS=libssl3t64
+            FFMPEG_DATE=${{ steps.ffmpeg.outputs.date }}
+            FFMPEG_VERSION=${{ steps.ffmpeg.outputs.version }}
+            YTDLP_DATE=${{ fromJSON(steps.ytdlp.outputs.latest-release).tag.name }}
+            YTDLP_EJS_VERSION=${{ fromJSON(steps.ejs.outputs.latest-release).tag.name }}
